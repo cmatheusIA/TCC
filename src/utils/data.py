@@ -48,6 +48,9 @@ class PointCloudPreprocessor:
             xyz, rgb, normals, scalar, labels = self._voxelize(
                 xyz, rgb, normals, scalar, labels)
 
+        # Salvar valor bruto do scalar APÓS voxelização, ANTES da normalização
+        raw_scalar = scalar.reshape(-1).copy() if scalar is not None else None
+
         if self.normalize_features:
             if rgb    is not None: rgb    = self._normalize_rgb(rgb)
             if scalar is not None: scalar = self._normalize_scalar(scalar)
@@ -63,7 +66,8 @@ class PointCloudPreprocessor:
         }
 
         return {'xyz': xyz, 'rgb': rgb, 'normals': normals,
-                'scalar': scalar, 'labels': labels, 'extra': extra}
+                'scalar': scalar, 'labels': labels, 'extra': extra,
+                'raw_scalar': raw_scalar}
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -438,6 +442,7 @@ def load_ply_file(path: str, preprocessor: PointCloudPreprocessor = None,
             base_feats.append(sc_extra)  # cols 16-17
 
         features = np.concatenate(base_feats, axis=1).astype(np.float32)
+        features = np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
 
         if features.shape[1] != INPUT_DIM:
             pad = INPUT_DIM - features.shape[1]
@@ -446,12 +451,13 @@ def load_ply_file(path: str, preprocessor: PointCloudPreprocessor = None,
             ) if pad > 0 else features[:, :INPUT_DIM]
 
         return {
-            'features' : features,
-            'labels'   : labels,
-            'xyz'      : xyz,          # ← adicionar esta linha
-            'filename' : os.path.basename(path),
-            'has_crack': has_crack,
-            'n_points' : len(xyz),
+            'features'  : features,
+            'labels'    : labels,
+            'xyz'       : xyz,
+            'raw_scalar': proc.get('raw_scalar'),   # valor bruto pré-normalização
+            'filename'  : os.path.basename(path),
+            'has_crack' : has_crack,
+            'n_points'  : len(xyz),
         }
 
     except Exception as e:

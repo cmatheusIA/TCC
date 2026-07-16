@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from scipy.spatial import cKDTree
 from sklearn.metrics import f1_score, roc_auc_score, average_precision_score
 
-from utils.config import (BASE_PATH, DATA_TRAIN_BIN, setup_logging, POS_WEIGHT_DEFAULT)
+from utils.config import (BASE_PATH, DATA_TRAIN_BIN, setup_logging, POS_WEIGHT_DEFAULT, INPUT_DIM)
 from utils.data import load_folder
 from scalar_gat import binary_focal_loss, compute_pos_weight
 from utils.visualization import save_crack_ply, plot_loco_metrics
@@ -33,7 +33,7 @@ DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 M_PATCHES        = 64     # FPS centers per cloud
 K_PATCH          = 32     # points per patch
-TOKEN_DIM        = 35     # 16D mean + 16D std + 3D center
+TOKEN_DIM        = INPUT_DIM * 2 + 3  # mean + std per feature + 3D center
 D_MODEL          = 128
 N_HEADS          = 4
 N_ENC_LAYERS     = 4
@@ -274,7 +274,7 @@ def fixmatch_loss(student: nn.Module, unlabeled_feats: torch.Tensor,
 
     student.train()
     feats_np = unlabeled_feats.cpu().numpy()
-    feats_aug_np, _ = _aug(feats_np, rng=np.random.default_rng())
+    feats_aug_np, _ = _aug(feats_np, rng=np.random.default_rng(), dropout_max=0.0)
     feats_strong = torch.tensor(feats_aug_np, device=unlabeled_feats.device)
 
     min_n = min(feats_strong.size(0), mask.size(0))

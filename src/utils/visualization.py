@@ -37,26 +37,32 @@ def save_crack_ply(
     if parent:
         os.makedirs(parent, exist_ok=True)
     N = len(xyz)
-    dtype = [('x', np.float32), ('y', np.float32), ('z', np.float32),
-             ('red', np.uint8), ('green', np.uint8), ('blue', np.uint8)]
+    dtype_pred = [('x', np.float32), ('y', np.float32), ('z', np.float32),
+                  ('red', np.uint8), ('green', np.uint8), ('blue', np.uint8),
+                  ('scalar_labels', np.float32)]
 
-    def _write(colors: np.ndarray, path: str) -> None:
-        v = np.zeros(N, dtype=dtype)
+    dtype_rgb = [('x', np.float32), ('y', np.float32), ('z', np.float32),
+                 ('red', np.uint8), ('green', np.uint8), ('blue', np.uint8),
+                 ('scalar_labels', np.float32)]
+
+    def _write(colors: np.ndarray, labels: np.ndarray, path: str) -> None:
+        v = np.zeros(N, dtype=dtype_pred)
         v['x'] = xyz[:, 0]; v['y'] = xyz[:, 1]; v['z'] = xyz[:, 2]
         v['red'] = colors[:, 0]; v['green'] = colors[:, 1]; v['blue'] = colors[:, 2]
+        v['scalar_labels'] = labels.astype(np.float32)
         PlyData([PlyElement.describe(v, 'vertex')], text=False).write(path)
 
-    # PLY de predições — crack em vermelho
+    # PLY de predições — crack em vermelho, scalar_labels=pred
     c_pred = (np.clip(rgb_orig, 0.0, 1.0) * 255).astype(np.uint8)
     c_pred[pred_labels.astype(bool)] = [255, 0, 0]
-    _write(c_pred, out_path)
+    _write(c_pred, pred_labels.astype(np.float32), out_path)
 
-    # PLY de ground-truth — crack em vermelho (opcional)
+    # PLY de ground-truth — crack em vermelho, scalar_labels=gt (opcional)
     if gt_labels is not None:
         base, ext = os.path.splitext(out_path)
         c_gt = (np.clip(rgb_orig, 0.0, 1.0) * 255).astype(np.uint8)
         c_gt[gt_labels.astype(bool)] = [255, 0, 0]
-        _write(c_gt, base + '_gt' + ext)
+        _write(c_gt, gt_labels.astype(np.float32), base + '_gt' + ext)
 
 
 def plot_loco_metrics(

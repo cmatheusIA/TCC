@@ -18,7 +18,6 @@ import torch.nn.functional as F
 from torch_geometric.nn import MessagePassing
 from torch_geometric.utils import softmax as pyg_softmax
 from torch_cluster import knn_graph
-from torch.cuda.amp import autocast, GradScaler
 from sklearn.metrics import (roc_auc_score, f1_score, average_precision_score,
                              jaccard_score, confusion_matrix)
 
@@ -35,11 +34,15 @@ RESULTS_DIR = f'{BASE_PATH}/results_scalar_gat'
 PLY_DIR     = f'{RESULTS_DIR}/ply'
 VIS_DIR     = f'{RESULTS_DIR}/vis'
 _VIS_KEYS   = {'xyz', 'rgb_orig', 'preds', 'gt_labels'}
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+N_WORKERS  = 1     # folds em paralelo — 2 workers evitam saturar CPU no WSL
+# Múltiplos workers + CUDA → illegal memory access nos kernels scatter do PyG.
+# Com N_WORKERS>1 força CPU; N_WORKERS=1 pode usar CUDA se disponível.
+DEVICE = torch.device(
+    'cpu' if N_WORKERS > 1 else ('cuda' if torch.cuda.is_available() else 'cpu')
+)
 
 # ── Hyperparameters ────────────────────────────────────────────────────────
 K_GRAPH    = 8     # kNN graph connectivity (16→8: 2× menos arestas → ~2× mais rápido)
-N_WORKERS  = 16    # folds em paralelo (14GB free / ~0.6GB por fold ≈ 23 max)
 HEADS_1    = 4     # GAT layer 1 heads
 DIM_1      = 64    # GAT layer 1 out per head  → 256 total (concat)
 HEADS_2    = 4     # GAT layer 2 heads
@@ -47,8 +50,9 @@ DIM_2      = 128   # GAT layer 2 out per head → 128 total (mean)
 LR         = 1e-3
 EPOCHS     = 100
 PATIENCE   = 20
-DROPOUT    = 0.3
-JITTER_STD = 0.001
+DROPOUT          = 0.3
+JITTER_STD       = 0.001
+MAX_NORMAL_NODES = 20_000  # n_avarias grandes: nós amostrados/epoch (avarias: sempre completas)
 
 
 # ── Loss ──────────────────────────────────────────────────────────────────
@@ -115,6 +119,7 @@ class ScalarGATConv(MessagePassing):
         e     = F.leaky_relu((cat * self.att).sum(-1), 0.2) # (E, heads)
         sim   = -torch.abs(sf_i - sf_j) / sigma_sf          # (E,)
         e     = e + self.alpha_bias * sim.unsqueeze(-1)      # (E, heads)
+        e     = e.nan_to_num(nan=0.0, posinf=20.0, neginf=-20.0)  # inf-inf=NaN antes do clamp
         alpha = pyg_softmax(e, index)                        # (E, heads) — softmax per dst
         alpha = F.dropout(alpha, p=self.dropout_p, training=self.training)
         return H_j * alpha.unsqueeze(-1)                     # (E, heads, out)
@@ -176,6 +181,26 @@ def _build_edge_index(xyz: np.ndarray, k: int) -> torch.Tensor:
     return torch.tensor(np.stack([sources, targets], axis=0), dtype=torch.long)
 
 
+def _sample_subgraph(x: torch.Tensor, y: torch.Tensor, sf: torch.Tensor,
+                     ei: torch.Tensor, n_nodes: int):
+    """
+    Amostra n_nodes nós aleatórios + arestas induzidas.
+    Usado apenas em nuvens normais (has_crack=False) — avarias processadas completas.
+    """
+    N = x.size(0)
+    if N <= n_nodes:
+        return x, y, sf, ei
+    idx = torch.randperm(N, device=x.device)[:n_nodes]
+    idx = idx.sort().values
+    mask = torch.zeros(N, dtype=torch.bool, device=x.device)
+    mask[idx] = True
+    src, dst = ei
+    ei_sub = ei[:, mask[src] & mask[dst]]
+    remap = torch.full((N,), -1, dtype=torch.long, device=x.device)
+    remap[idx] = torch.arange(n_nodes, device=x.device)
+    return x[idx], y[idx], sf[idx], remap[ei_sub]
+
+
 # ── Augmentation ───────────────────────────────────────────────────────────
 
 def augment_cloud(features: torch.Tensor, sf_mask_p: float = 0.1) -> torch.Tensor:
@@ -196,17 +221,22 @@ LOG_EVERY = 10   # imprime progresso a cada N epochs
 
 def _cache_clouds(clouds: list) -> list:
     """
-    Pré-computa edge_index (scipy CPU) e move tensores para DEVICE.
-    edge_index é computado dos XYZ originais e reutilizado entre epochs.
+    Move tensores para DEVICE. edge_index é lido de d['edge_index'] (pré-computado
+    no processo pai e serializado junto com fold_args) — evita reconstruir o kNN
+    por worker.
     """
     cache = []
     for d in clouds:
-        xyz_np = d['features'][:, :3].astype(np.float32)
-        ei     = _build_edge_index(xyz_np, K_GRAPH).to(DEVICE)
-        x      = torch.tensor(d['features'], dtype=torch.float32).to(DEVICE)
-        y      = torch.tensor(d['labels'],   dtype=torch.long).to(DEVICE)
-        sf     = x[:, 9:10].clone()
-        cache.append((x, y, sf, ei))
+        ei_cpu = d.get('edge_index')
+        if ei_cpu is None:
+            xyz_np = d['features'][:, :3].astype(np.float32)
+            ei_cpu = _build_edge_index(xyz_np, K_GRAPH)
+        ei        = ei_cpu.to(DEVICE)
+        x         = torch.tensor(d['features'], dtype=torch.float32).to(DEVICE)
+        y         = torch.tensor(d['labels'],   dtype=torch.long).to(DEVICE)
+        sf        = x[:, 9:10].clone()
+        is_normal = not d.get('has_crack', False)
+        cache.append((x, y, sf, ei, is_normal))
     return cache
 
 
@@ -219,7 +249,6 @@ def train_one_fold(train_clouds: list, val_clouds: list,
 
     best_val_loss, patience_cnt, best_state = np.inf, 0, None
     best_epoch = 0
-    scaler = GradScaler()
 
     pos_w = compute_pos_weight(train_clouds, DEVICE)
 
@@ -239,17 +268,16 @@ def train_one_fold(train_clouds: list, val_clouds: list,
         train_losses = []
         perm = np.random.permutation(len(train_cache))
         for i in perm:
-            x, y, sf, ei = train_cache[i]
+            x, y, sf, ei, is_normal = train_cache[i]
+            if is_normal and x.size(0) > MAX_NORMAL_NODES:
+                x, y, sf, ei = _sample_subgraph(x, y, sf, ei, MAX_NORMAL_NODES)
             x_aug = augment_cloud(x)
             opt.zero_grad()
-            with autocast():
-                logits = model(x_aug, sf, edge_index=ei)
-                loss   = binary_focal_loss(logits, y.float(), pos_w)
-            scaler.scale(loss).backward()
-            scaler.unscale_(opt)
+            logits = model(x_aug, sf, edge_index=ei)
+            loss   = binary_focal_loss(logits, y.float(), pos_w)
+            loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(opt)
-            scaler.update()
+            opt.step()
             train_losses.append(loss.item())
 
         sched.step()
@@ -258,10 +286,9 @@ def train_one_fold(train_clouds: list, val_clouds: list,
         model.eval()
         val_losses = []
         with torch.no_grad():
-            for x, y, sf, ei in val_cache:
-                with autocast():
-                    logits = model(x, sf, edge_index=ei)
-                    val_losses.append(binary_focal_loss(logits, y.float(), pos_w).item())
+            for x, y, sf, ei, _ in val_cache:
+                logits = model(x, sf, edge_index=ei)
+                val_losses.append(binary_focal_loss(logits, y.float(), pos_w).item())
 
         avg_train = float(np.mean(train_losses)) if train_losses else float('nan')
         avg_val   = float(np.mean(val_losses))   if val_losses   else float('nan')
@@ -299,6 +326,9 @@ def train_one_fold(train_clouds: list, val_clouds: list,
 
 def _fold_worker(args: tuple):
     """Executa um fold completo num processo independente."""
+    os.nice(10)   # cede CPU para outras tarefas — PC fica responsivo
+    n_cores = os.cpu_count() or 4
+    torch.set_num_threads(max(1, n_cores // N_WORKERS))   # evita contention entre workers
     i, n_labeled, test_d, train_clouds, val_clouds, seed = args
 
     np.random.seed(seed)
@@ -319,14 +349,25 @@ def _fold_worker(args: tuple):
     model = train_one_fold(train_clouds, val_clouds, verbose=False)
     elapsed = time.time() - t0
 
+    # Sanitiza buffers BN que possam ter sido corrompidos por overflow fp16
+    for bn_mod in model.modules():
+        if isinstance(bn_mod, nn.BatchNorm1d):
+            bn_mod.running_mean.nan_to_num_(nan=0.0)
+            bn_mod.running_var.nan_to_num_(nan=1.0, posinf=1.0, neginf=1.0)
+
     model.eval()
     with torch.no_grad():
-        x  = torch.tensor(test_d['features'], dtype=torch.float32).to(DEVICE)
-        sf = x[:, 9:10]
-        ei = _build_edge_index(test_d['features'][:, :3], K_GRAPH).to(DEVICE)
-        with autocast():
-            logits = model(x, sf, edge_index=ei)   # (N, 1)
+        feat_np = test_d['features']
+        x       = torch.tensor(feat_np, dtype=torch.float32).to(DEVICE)
+        sf      = x[:, 9:10]
+        ei_cpu  = test_d.get('edge_index')
+        if ei_cpu is None:
+            ei_cpu = _build_edge_index(feat_np[:, :3], K_GRAPH)
+        ei = ei_cpu.to(DEVICE)
+        logits = model(x, sf, edge_index=ei)   # (N, 1)
         probs = torch.sigmoid(logits).cpu().numpy().ravel()   # (N,)
+
+    probs = np.nan_to_num(probs, nan=0.5, posinf=1.0, neginf=0.0)
 
     auroc = float(roc_auc_score(y_test, probs))
     ap    = float(average_precision_score(y_test, probs))
@@ -379,11 +420,26 @@ def run_loco(labeled: list, normals: list, n_workers: int = N_WORKERS) -> list:
         train_set += normals
         fold_args.append((i, n_labeled, test_d, train_set, val_set, i * 42))
 
+    # Pré-computa edge_index no processo pai e embute no dict de cada nuvem.
+    # Com spawn, os dicts são serializados junto com fold_args — kNN é computado
+    # 1× por nuvem aqui em vez de 1× por fold dentro de cada worker.
+    all_clouds = labeled + normals
+    t_ei = time.time()
+    for d in all_clouds:
+        if 'edge_index' not in d:
+            xyz_np = d['features'][:, :3].astype(np.float32)
+            d['edge_index'] = _build_edge_index(xyz_np, K_GRAPH)
+    log.info(f"edge_index pré-computado: {len(all_clouds)} nuvens ({time.time()-t_ei:.1f}s)")
+
     log.info(f"\n{len(fold_args)} folds  |  {n_workers} workers em paralelo")
 
-    ctx = mp.get_context('spawn')
-    with ctx.Pool(processes=n_workers) as pool:
+    ctx  = mp.get_context('spawn')
+    pool = ctx.Pool(processes=n_workers)
+    try:
         raw = pool.map(_fold_worker, fold_args)
+    finally:
+        pool.close()   # envia sentinel: workers saem limpos (sem SIGTERM)
+        pool.join()
 
     results = [r for r in raw if r is not None]
     return results

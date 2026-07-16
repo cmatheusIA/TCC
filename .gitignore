@@ -6,6 +6,9 @@ __pycache__/
 .claude
 .venv
 
+.ipynb_checkpoints
+.pytest_cache
+
 *.ply
 *.png
 
@@ -13,10 +16,41 @@ __pycache__/
 *.pth
 *.log
 
+*.zip
+
+CLAUDE.md
 
 models_ts/
 models_v5/
 
 pretrained_models/
+
+data/
+data_abnt/
+
+docs/
+
+logs/
+
+apresentacao/
+
+apresentacao_final/
+
+correcao_ajustes/
+
+old_models/
+
+texto_latex_v2/
+
+textos_md/
+
+imgs/
+
+viz_all/
+
+old_results/
+
+results_ptv3_sf_fusion/
+
 
 *.Identifier

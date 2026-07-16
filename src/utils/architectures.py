@@ -770,8 +770,8 @@ class PTv3Teacher(nn.Module):
 
         # SF branch: canal dedicado com máxima prioridade.
         # IQR norm: robusto a outliers e invariante à calibração entre nuvens.
-        sf_iqr = self._iqr_norm_sf(x[:, 9:10])   # (N, 1)
-        h_sf   = self.sf_branch(sf_iqr)            # (N, 128)
+        sf_iqr = self._iqr_norm_sf(x[:, 9:10]).to(x.device)   # (N, 1)
+        h_sf   = self.sf_branch(sf_iqr)                         # (N, 128)
 
         # feature_adapter: contexto geral dos 16D (inclui SF, mas compartilhado).
         h_adapt = self.feature_adapter(x)           # (N, 128)

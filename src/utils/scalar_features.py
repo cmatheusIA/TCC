@@ -13,7 +13,8 @@ def _local_z_score(xyz: np.ndarray, scalar: np.ndarray, k: int) -> np.ndarray:
     k_q = min(k + 1, len(xyz))
     _, idx = cKDTree(xyz).query(xyz, k=k_q, workers=-1)
     nb = scalar[idx[:, 1:]]
-    return ((scalar - nb.mean(1)) / (nb.std(1) + 1e-8)).astype(np.float32)
+    z = (scalar - nb.mean(1)) / (nb.std(1) + 1e-8)
+    return np.clip(z, -10.0, 10.0).astype(np.float32)
 
 
 def _gradient_mag(xyz: np.ndarray, scalar: np.ndarray, k: int) -> np.ndarray:
